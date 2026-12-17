@@ -1,0 +1,174 @@
+name: Sync upstream musl
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Which upstream source to sync
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - github-fork
+          - musl-libc
+  schedule:
+    # Daily: sync from the GitHub fork this repository was forked from.
+    - cron: '17 4 * * *'
+    # Monthly: sync directly from upstream musl-libc.
+    - cron: '37 5 1 * *'
+
+permissions:
+  contents: write
+  issues: write
+
+env:
+  GITHUB_FORK_URL: https://github.com/kraj/musl.git
+  GITHUB_FORK_BRANCH: kraj/master
+  MUSL_LIBC_URL: https://git.musl-libc.org/cgit/musl
+  MUSL_LIBC_BRANCH: master
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          echo "DEFAULT_BRANCH=${{ github.event.repository.default_branch }}" >> "$GITHUB_ENV"
+
+      - name: Sync upstream
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          open_issue() {
+            local title="$1"
+            local body="$2"
+            echo "::error::$title"
+            gh issue create --title "$title" --body "$body" || {
+              echo "::warning::Failed to create GitHub issue"
+            }
+          }
+
+          sync_source() {
+            local name="$1"
+            local url="$2"
+            local branch="$3"
+            local ref="refs/remotes/$name/$branch"
+            local remote="source-$name"
+
+            echo "::group::Fetching $name ($url, branch $branch)"
+            git remote remove "$remote" >/dev/null 2>&1 || true
+            git remote add "$remote" "$url"
+
+            # musl-libc's cgit server is sometimes unreachable/times out. Treat a
+            # failed fetch as "not available right now" and try again next time.
+            if ! timeout --signal=TERM 120s git -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=30 \
+                fetch --tags "$remote" "+refs/heads/$branch:$ref"; then
+              echo "::warning::Could not fetch $name from $url (timeout or network failure); skipping."
+              git remote remove "$remote" >/dev/null 2>&1 || true
+              echo "::endgroup::"
+              return 0
+            fi
+            echo "::endgroup::"
+
+            echo "Pushing tags from $name to origin..."
+            local tag_push_output
+            if ! tag_push_output=$(git push origin --tags 2>&1); then
+              echo "$tag_push_output"
+              local title="Upstream sync failed: could not push tags from $name"
+              local body
+              body=$(printf 'Fetched tags from `%s` (`%s`), but pushing them to this fork failed.\n\n- Source: %s\n- Branch: `%s`\n- Workflow run: %s/%s/actions/runs/%s\n\nPush output:\n\n```\n%s\n```\n' \
+                "$name" "$url" "$url" "$branch" \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$tag_push_output")
+              open_issue "$title" "$body"
+            else
+              echo "$tag_push_output"
+            fi
+
+            local upstream_sha
+            upstream_sha=$(git rev-parse "$ref")
+            local upstream_short
+            upstream_short=$(git rev-parse --short "$upstream_sha")
+
+            if git merge-base --is-ancestor "$ref" HEAD; then
+              echo "$name ($branch) is already up to date at $upstream_short"
+              git remote remove "$remote" >/dev/null 2>&1 || true
+              return 0
+            fi
+
+            local pre_merge_sha
+            pre_merge_sha=$(git rev-parse HEAD)
+
+            echo "Merging $name ($branch @ $upstream_short) into $DEFAULT_BRANCH..."
+            local merge_output
+            if merge_output=$(git merge --no-edit --no-ff "$ref" 2>&1); then
+              echo "$merge_output"
+            else
+              echo "$merge_output"
+              local conflict_files conflict_diff
+              conflict_files=$(git diff --name-only --diff-filter=U || true)
+              conflict_diff=$(git diff --diff-filter=U || true)
+              git merge --abort >/dev/null 2>&1 || git reset --hard "$pre_merge_sha" >/dev/null 2>&1 || true
+
+              local title="Upstream sync failed: merge conflict from $name ($branch @ $upstream_short)"
+              local body
+              body=$(printf 'Automatic sync from `%s` (`%s`) into `%s` failed because of merge conflicts.\n\n- Source: %s\n- Branch: `%s`\n- Commit: `%s`\n- Workflow run: %s/%s/actions/runs/%s\n\nConflicted files:\n\n```\n%s\n```\n\nConflict diff:\n\n```diff\n%s\n```\n\nMerge output:\n\n```\n%s\n```\n' \
+                "$name" "$url" "$DEFAULT_BRANCH" "$url" "$branch" "$upstream_sha" \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" \
+                "$conflict_files" "$conflict_diff" "$merge_output")
+              open_issue "$title" "$body"
+              git remote remove "$remote" >/dev/null 2>&1 || true
+              return 0
+            fi
+
+            echo "Pushing merge to $DEFAULT_BRANCH..."
+            if ! git push origin "HEAD:$DEFAULT_BRANCH"; then
+              local title="Upstream sync failed: could not push $name ($branch @ $upstream_short)"
+              local body
+              body=$(printf 'Automatic sync from `%s` (`%s`) into `%s` merged successfully locally, but pushing failed.\n\n- Source: %s\n- Branch: `%s`\n- Commit: `%s`\n- Workflow run: %s/%s/actions/runs/%s\n\nMerge output:\n\n```\n%s\n```\n' \
+                "$name" "$url" "$DEFAULT_BRANCH" "$url" "$branch" "$upstream_sha" \
+                "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$merge_output")
+              open_issue "$title" "$body"
+              git reset --hard "$pre_merge_sha" >/dev/null 2>&1 || true
+              git remote remove "$remote" >/dev/null 2>&1 || true
+              return 0
+            fi
+
+            git remote remove "$remote" >/dev/null 2>&1 || true
+          }
+
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            SOURCE="${{ inputs.source }}"
+          elif [ "${{ github.event.schedule }}" = "17 4 * * *" ]; then
+            SOURCE="github-fork"
+          else
+            SOURCE="musl-libc"
+          fi
+
+          case "$SOURCE" in
+            both)
+              sync_source github-fork "$GITHUB_FORK_URL" "$GITHUB_FORK_BRANCH"
+              sync_source musl-libc "$MUSL_LIBC_URL" "$MUSL_LIBC_BRANCH"
+              ;;
+            github-fork)
+              sync_source github-fork "$GITHUB_FORK_URL" "$GITHUB_FORK_BRANCH"
+              ;;
+            musl-libc)
+              sync_source musl-libc "$MUSL_LIBC_URL" "$MUSL_LIBC_BRANCH"
+              ;;
+            *)
+              echo "::error::Unknown source: $SOURCE"
+              exit 1
+              ;;
+          esac
